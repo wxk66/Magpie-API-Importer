@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Sub2API / NewAPI 添加到 Magpie
 // @namespace    local.add-to-magpie
-// @version      1.2.0
-// @description  在 Sub2API / NewAPI 的每个 API Key 行添加 Magpie 导入按钮
+// @version      1.4.0
+// @description  在 Sub2API / NewAPI 的每个 API Key 行添加 Magpie 导入按钮，支持选择协议、独立供应商 ID 与站点信息自动填充
 // @match        http://*/*
 // @match        https://*/*
 // @grant        none
@@ -13,11 +13,37 @@
   'use strict';
 
   const BUTTON_MARK = 'data-add-to-magpie-row-button';
+  const MENU_MARK = 'data-add-to-magpie-menu';
+  const STORAGE_KEY = 'add-to-magpie:last-protocol';
+  const BUTTON_TEXT = '添加到 Magpie';
   const FULL_KEY_PATTERN = /\bsk-[A-Za-z0-9_-]{8,}\b/g;
   const MASKED_KEY_PATTERN = /\bsk-[^\s"'<>]*(?:\*+|•+|…+|\.{3,}|·{2,})[^\s"'<>]*/i;
   const KEY_LABEL_PATTERN = /api\s*key|api\s*密钥|密钥|令牌|token/i;
   const KEY_PAGE_PATTERN = /(?:api[-_\s]?keys?|tokens?|credentials?|key[-_\s]?management)/i;
   const COPY_PATTERN = /copy|复制|拷贝|clipboard/i;
+
+  // Magpie 官方导入链接支持的端点参数，见 https://usemagpie.ai/docs/import
+  const PROTOCOLS = {
+    chat: {
+      label: 'OpenAI Chat Completions',
+      hint: 'Base URL 以 /v1 结尾，Magpie 会拼接 /chat/completions',
+    },
+    responses: {
+      label: 'OpenAI Responses',
+      hint: 'Base URL 以 /v1 结尾，Codex 等 Responses 客户端使用',
+    },
+    anthropic: {
+      label: 'Anthropic Messages',
+      hint: 'Base URL 为站点根地址，不带 /v1',
+    },
+    gemini: {
+      label: 'Google Gemini',
+      hint: 'Base URL 以 /v1beta 结尾',
+    },
+  };
+  const PROTOCOL_ORDER = ['chat', 'responses', 'anthropic', 'gemini'];
+
+  let activeMenu = null;
 
   function isVisible(element) {
     if (!(element instanceof HTMLElement)) return false;
@@ -39,7 +65,9 @@
 
   function fullKeyFromText(text) {
     if (!text || MASKED_KEY_PATTERN.test(text)) return null;
+    FULL_KEY_PATTERN.lastIndex = 0;
     const match = String(text).match(FULL_KEY_PATTERN);
+    FULL_KEY_PATTERN.lastIndex = 0;
     return match ? match[0] : null;
   }
 
@@ -79,10 +107,8 @@
         ? element.value : element.textContent || '';
       if (/\bsk-[A-Za-z0-9_*•·.…xX_-]{3,}\b/.test(text) &&
         (FULL_KEY_PATTERN.test(text) || MASKED_KEY_PATTERN.test(text))) {
-        if (!isVisible(element)) {
-          FULL_KEY_PATTERN.lastIndex = 0;
-          continue;
-        }
+        FULL_KEY_PATTERN.lastIndex = 0;
+        if (!isVisible(element)) continue;
         const hasKeyDescendant = [...element.children].some((child) =>
           /\bsk-[A-Za-z0-9_*•·.…xX_-]{3,}\b/.test(child.textContent || ''));
         if (!hasKeyDescendant && !result.some((item) => item.contains(element))) result.push(element);
@@ -152,6 +178,10 @@
     return fullKeyFromText(row.innerText || '');
   }
 
+  function trimTrailingSlashes(pathname) {
+    return pathname.replace(/\/+$/, '');
+  }
+
   function findBaseUrl() {
     const candidates = [];
     for (const element of document.querySelectorAll('input, textarea, a')) {
@@ -168,7 +198,7 @@
           if (url.origin !== location.origin || !/\/v1(?:\/|$)/i.test(url.pathname)) continue;
           url.search = '';
           url.hash = '';
-          url.pathname = url.pathname.replace(/\/+$/, '');
+          url.pathname = trimTrailingSlashes(url.pathname);
           return url.toString();
         } catch {
           // 忽略页面中的非 URL 文本。
@@ -178,29 +208,211 @@
     return `${location.origin}/v1`;
   }
 
-  function providerNameForRow(row) {
-    const heading = row.querySelector('h1, h2, h3, h4, [data-name]');
-    const headingValue = heading?.getAttribute('data-name') || heading?.textContent?.trim();
-    if (headingValue) return headingValue.slice(0, 80);
-
-    const firstCell = row.querySelector('td, [role="cell"]');
-    const cellValue = firstCell?.innerText?.trim();
-    if (cellValue && !/\bsk-/i.test(cellValue) && cellValue.length <= 80) return cellValue;
-
-    return document.title.replace(/\s*[|｜-].*$/, '').trim().slice(0, 80) || location.hostname;
+  // 由站点域名推导供应商 ID：去掉 www.，特殊符号转连字符，只保留小写英文与数字。
+  function providerIdFromHost(hostname) {
+    const host = String(hostname || '').toLowerCase().replace(/^www\./, '');
+    const id = host.replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+    return id || 'provider';
   }
 
-  function createImportUrl(apiKey, row) {
-    const params = new URLSearchParams({ name: providerNameForRow(row), chat: findBaseUrl(), key: apiKey });
+  const GENERIC_KEY_NAME = /^(?:api\s*(?:key|keys|密钥|令牌)|密钥|令牌|token|tokens|default|默认)$/i;
+
+  function validSiteName(value) {
+    const name = String(value || '').trim();
+    return name && name.length <= 80 && !GENERIC_KEY_NAME.test(name) ? name : null;
+  }
+
+  // 站点级配置：Sub2API 在页面内注入 window.__APP_CONFIG__.site_name，NewAPI 使用 localStorage。
+  function configuredSiteName() {
+    const sources = [];
+    try {
+      if (typeof unsafeWindow !== 'undefined' && unsafeWindow.__APP_CONFIG__) sources.push(unsafeWindow.__APP_CONFIG__);
+      if (window.__APP_CONFIG__) sources.push(window.__APP_CONFIG__);
+    } catch {
+      // 跨域或只读时忽略。
+    }
+    for (const config of sources) {
+      const name = validSiteName(config?.site_name || config?.system_name || config?.systemName);
+      if (name) return name;
+    }
+    try {
+      const stored = JSON.parse(window.localStorage.getItem('user') || 'null');
+      const name = validSiteName(stored?.system_name || stored?.systemName);
+      if (name) return name;
+    } catch {
+      // localStorage 不可用时忽略。
+    }
+    return null;
+  }
+
+  function providerNameForRow() {
+    const configured = configuredSiteName();
+    if (configured) return configured;
+
+    const metaName = validSiteName(document.querySelector('meta[property="og:site_name"]')?.getAttribute('content'));
+    if (metaName) return metaName;
+
+    const titleName = validSiteName(document.title.replace(/\s*[|｜\-–—].*$/, ''));
+    if (titleName) return titleName;
+
+    return location.hostname.replace(/^www\./, '') || location.hostname;
+  }
+
+  function iconUrlFromAttribute(raw, pageUrl) {
+    if (!raw) return null;
+    try {
+      const url = new URL(raw, pageUrl);
+      return url.protocol === 'https:' ? url.toString() : null;
+    } catch {
+      return null;
+    }
+  }
+
+  // 优先站点图标（浏览器标签页同款），没有时退回 og:image；Magpie 只接受 https 图片。
+  function findIconUrl() {
+    const linkSelectors = [
+      'link[rel~="icon"][type="image/svg+xml"]',
+      'link[rel~="icon"]',
+      'link[rel="apple-touch-icon"]',
+      'link[rel="apple-touch-icon-precomposed"]',
+      'link[rel="mask-icon"]',
+    ];
+    for (const selector of linkSelectors) {
+      for (const link of document.querySelectorAll(selector)) {
+        const url = iconUrlFromAttribute(link.getAttribute('href'), location.href);
+        if (url) return url;
+      }
+    }
+    const ogImage = document.querySelector('meta[property="og:image"], meta[name="og:image"]');
+    return iconUrlFromAttribute(ogImage?.getAttribute('content'), location.href);
+  }
+
+  function endpointForProtocol(baseUrl, protocol) {
+    const url = new URL(baseUrl);
+    if (protocol === 'anthropic') {
+      url.pathname = url.pathname.replace(/\/v1$/i, '') || '/';
+      if (url.pathname === '/') url.pathname = '';
+      return url.toString().replace(/\/$/, '');
+    }
+    if (protocol === 'gemini') {
+      url.pathname = url.pathname.replace(/\/v1$/i, '/v1beta');
+      return url.toString();
+    }
+    return url.toString();
+  }
+
+  function createImportUrl(apiKey, row, protocol) {
+    const chosen = PROTOCOLS[protocol] ? protocol : 'chat';
+    const baseUrl = findBaseUrl();
+    const params = new URLSearchParams({
+      id: providerIdFromHost(location.hostname),
+      name: providerNameForRow(),
+      key: apiKey,
+      website: location.origin,
+    });
+    params.set(chosen, endpointForProtocol(baseUrl, chosen));
+    const icon = findIconUrl();
+    if (icon) params.set('icon', icon);
     return `magpie://import?${params.toString()}`;
   }
+
+  function loadLastProtocol() {
+    try {
+      const value = window.localStorage.getItem(STORAGE_KEY);
+      return PROTOCOLS[value] ? value : 'chat';
+    } catch {
+      return 'chat';
+    }
+  }
+
+  function saveLastProtocol(protocol) {
+    try {
+      window.localStorage.setItem(STORAGE_KEY, protocol);
+    } catch {
+      // 存储不可用时仅本次会话生效。
+    }
+  }
+
+  function closeMenu() {
+    if (!activeMenu) return;
+    activeMenu.remove();
+    activeMenu = null;
+  }
+
+  function openMenu(button, onPick) {
+    if (activeMenu && activeMenu.dataset.owner === button.dataset.owner) {
+      closeMenu();
+      return;
+    }
+    closeMenu();
+    const menu = document.createElement('div');
+    menu.setAttribute(MENU_MARK, 'true');
+    menu.dataset.owner = button.dataset.owner || '';
+    const rect = button.getBoundingClientRect();
+    Object.assign(menu.style, {
+      position: 'fixed',
+      left: `${Math.max(8, Math.min(rect.left, window.innerWidth - 288))}px`,
+      top: `${Math.min(rect.bottom + 4, window.innerHeight - 220)}px`,
+      zIndex: '2147483647',
+      minWidth: '280px',
+      padding: '6px',
+      background: '#fff',
+      color: '#111827',
+      border: '1px solid #d1d5db',
+      borderRadius: '8px',
+      boxShadow: '0 8px 24px rgba(0,0,0,.18)',
+      font: '13px/1.4 system-ui, sans-serif',
+      textAlign: 'left',
+    });
+    const title = document.createElement('div');
+    title.textContent = '选择 API 协议';
+    Object.assign(title.style, { padding: '4px 8px 6px', fontWeight: '600', color: '#6b7280' });
+    menu.append(title);
+    const last = loadLastProtocol();
+    for (const protocol of PROTOCOL_ORDER) {
+      const info = PROTOCOLS[protocol];
+      const option = document.createElement('button');
+      option.type = 'button';
+      option.textContent = `${protocol === last ? '✓ ' : ''}${info.label}`;
+      option.title = info.hint;
+      Object.assign(option.style, {
+        display: 'block', width: '100%', padding: '7px 8px', margin: '0', border: '0',
+        borderRadius: '6px', background: protocol === last ? '#eef4ff' : 'transparent',
+        color: '#111827', font: 'inherit', textAlign: 'left', cursor: 'pointer',
+      });
+      option.addEventListener('mouseenter', () => { option.style.background = '#eef4ff'; });
+      option.addEventListener('mouseleave', () => { option.style.background = protocol === last ? '#eef4ff' : 'transparent'; });
+      option.addEventListener('click', (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        closeMenu();
+        onPick(protocol);
+      });
+      menu.append(option);
+    }
+    const hint = document.createElement('div');
+    hint.textContent = '悬停查看端点规则；不选时默认 OpenAI Chat Completions';
+    Object.assign(hint.style, { padding: '6px 8px 4px', fontSize: '12px', color: '#6b7280' });
+    menu.append(hint);
+    document.body.append(menu);
+    activeMenu = menu;
+  }
+
+  document.addEventListener('mousedown', (event) => {
+    if (activeMenu && !activeMenu.contains(event.target)) closeMenu();
+  }, true);
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') closeMenu();
+  });
+  window.addEventListener('resize', closeMenu);
+  window.addEventListener('scroll', closeMenu, true);
 
   function setButtonMessage(button, message, color = '#b45309') {
     button.textContent = message;
     button.style.background = color;
     window.setTimeout(() => {
       if (button.isConnected) {
-        button.textContent = '添加到 Magpie';
+        button.textContent = BUTTON_TEXT;
         button.style.background = '#276ef1';
       }
     }, 2600);
@@ -211,8 +423,9 @@
     const button = document.createElement('button');
     button.type = 'button';
     button.setAttribute(BUTTON_MARK, 'true');
-    button.textContent = '添加到 Magpie';
-    button.title = '将这一行的完整 API Key 和 /v1 地址导入 Magpie';
+    button.dataset.owner = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    button.textContent = BUTTON_TEXT;
+    button.title = '将这一行的完整 API Key 和 /v1 地址导入 Magpie，点击后可选择协议';
     Object.assign(button.style, {
       marginLeft: '8px', padding: '5px 9px', border: '0', borderRadius: '6px',
       background: '#276ef1', color: '#fff', font: '600 12px/1.2 system-ui, sans-serif',
@@ -230,7 +443,11 @@
         setButtonMessage(button, '请先用原按钮复制完整 Key');
         return;
       }
-      window.location.href = createImportUrl(key, row);
+      button.textContent = BUTTON_TEXT;
+      openMenu(button, (protocol) => {
+        saveLastProtocol(protocol);
+        window.location.href = createImportUrl(key, row, protocol);
+      });
     });
     const actionCell = row.querySelector('td:last-child, [role="cell"]:last-child');
     (actionCell || row).append(button);
